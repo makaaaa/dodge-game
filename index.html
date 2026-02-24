@@ -23,13 +23,13 @@
 <canvas id="c"></canvas>
 <script>
 // ============================================================
-//  DODGE  —  弾幕サバイバル
-//  Controls: WASD / Arrow keys / Mouse / Touch
-//  SPACE = Dash (invincible burst)
-//  Near-miss bullets = Combo bonus points
+//  DODGE  —  弾幕サバイバル  v1.1
+//  Controls : WASD / Arrow / Mouse / Touch
+//  SPACE    : Dash (invincible burst)
+//  Near-miss: Combo bonus points
 // ============================================================
 
-const C = document.getElementById('c');
+const C   = document.getElementById('c');
 const ctx = C.getContext('2d');
 
 let W, H;
@@ -40,23 +40,34 @@ function resize() {
 resize();
 window.addEventListener('resize', () => {
   resize();
-  if (state === ST.PLAY) {
+  if (state === ST.PLAY && P) {
     P.x = Math.min(P.x, W - PR);
     P.y = Math.min(P.y, H - PR);
   }
 });
 
 /* ── Constants ── */
-const PR  = 8;    // player radius
-const BR  = 5;    // bullet radius
-const PS  = 4.5;  // player speed (px/frame)
-const DS  = 14;   // dash speed
-const DD  = 10;   // dash duration (frames)
-const DC  = 75;   // dash cooldown (frames)
-const NM  = 22;   // near-miss extra range (px)
+const PR = 8;    // player radius
+const BR = 5;    // bullet radius
+const PS = 4.5;  // player speed
+const DS = 14;   // dash speed
+const DD = 10;   // dash duration (frames)
+const DC = 75;   // dash cooldown (frames)
+const NM = 22;   // near-miss range (px)
+
+/* ── Phase config ── */
+//  diff = frame / (60 * 18)  →  0 at start, 1 at 18s, 6 capped at 108s
+const PHASE_DEFS = [
+  // [minDiff, label, color]
+  [0, 'PHASE 1', '#44ff88'],
+  [1, 'PHASE 2', '#88ffff'],
+  [2, 'PHASE 3', '#ffee44'],
+  [3, 'PHASE 4', '#ff8844'],
+  [4, 'PHASE 5', '#ff4444'],
+];
 
 /* ── Game states ── */
-const ST = { MENU: 0, PLAY: 1, DEAD: 2 };
+const ST = { MENU: 0, COUNTDOWN: 3, PLAY: 1, DEAD: 2 };
 let state = ST.MENU;
 
 /* ── Per-game variables ── */
@@ -64,14 +75,18 @@ let P, bullets, parts;
 let score, frame, combo, comboT;
 let dashCD, dashT, dashing;
 let patT, patName, spAngle, shakeT;
+let cdFrame;           // countdown frame counter (180 = 3s)
+let lastPhase;         // track phase changes
+let phaseNote, phaseNoteT, phaseNoteCol;
 
-/* ── Persistent best score ── */
+/* ── Persistent ── */
 let best = +localStorage.getItem('dg_best') || 0;
 
-/* ── Spawn patterns ── */
-const PATS = ['scatter', 'fan', 'spiral', 'cross', 'aim'];
+/* ── Menu demo bullets ── */
+let menuBuls = [];
+let menuT    = 0;
 
-/* ── Stars (persist across games) ── */
+/* ── Stars ── */
 const stars = Array.from({ length: 80 }, () => ({
   x: Math.random(), y: Math.random(),
   r: Math.random() * 1.5 + 0.3,
@@ -85,7 +100,28 @@ function init() {
   score = frame = combo = comboT = 0;
   dashCD = dashT = shakeT = patT = spAngle = 0;
   dashing = false;
-  patName = 'scatter';
+  patName   = 'scatter';
+  lastPhase = 0;
+  phaseNote = ''; phaseNoteT = 0; phaseNoteCol = '#fff';
+}
+
+/* ── Difficulty helpers ── */
+function getDiff() {
+  return Math.min(6, frame / (60 * 18));
+}
+function getPhaseIdx(diff) {
+  let idx = 0;
+  for (let i = 0; i < PHASE_DEFS.length; i++) {
+    if (diff >= PHASE_DEFS[i][0]) idx = i;
+  }
+  return idx;
+}
+function availablePats(diff) {
+  if (diff < 1) return ['scatter'];
+  if (diff < 2) return ['scatter', 'aim'];
+  if (diff < 3) return ['scatter', 'aim', 'fan'];
+  if (diff < 4) return ['scatter', 'aim', 'fan', 'spiral'];
+  return ['scatter', 'aim', 'fan', 'spiral', 'cross'];
 }
 
 /* ── Input ── */
@@ -95,8 +131,8 @@ let mx = -1, my = -1, useMouse = false;
 document.addEventListener('keydown', e => {
   K[e.code] = true;
   if (e.code === 'Space') {
-    if (state !== ST.PLAY) { init(); state = ST.PLAY; }
-    else dash();
+    if (state === ST.MENU || state === ST.DEAD) startCountdown();
+    else if (state === ST.PLAY) dash();
   }
   if (!['F5', 'F11', 'F12'].includes(e.code)) e.preventDefault();
 });
@@ -108,14 +144,14 @@ C.addEventListener('mousemove', e => {
   useMouse = true;
 });
 C.addEventListener('click', () => {
-  if (state !== ST.PLAY) { init(); state = ST.PLAY; }
+  if (state === ST.MENU || state === ST.DEAD) startCountdown();
 });
 C.addEventListener('touchstart', e => {
   const r = C.getBoundingClientRect();
   mx = e.touches[0].clientX - r.left;
   my = e.touches[0].clientY - r.top;
   useMouse = true;
-  if (state !== ST.PLAY) { init(); state = ST.PLAY; }
+  if (state === ST.MENU || state === ST.DEAD) startCountdown();
   e.preventDefault();
 }, { passive: false });
 C.addEventListener('touchmove', e => {
@@ -124,6 +160,13 @@ C.addEventListener('touchmove', e => {
   my = e.touches[0].clientY - r.top;
   e.preventDefault();
 }, { passive: false });
+
+/* ── Start with countdown ── */
+function startCountdown() {
+  init();
+  cdFrame = 180; // 3 seconds
+  state   = ST.COUNTDOWN;
+}
 
 /* ── Dash ── */
 function dash() {
@@ -137,78 +180,127 @@ function spawnParts(x, y, n, col, maxSpd, life) {
   for (let i = 0; i < n; i++) {
     const a = Math.random() * Math.PI * 2;
     const s = Math.random() * maxSpd + 1;
-    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life, ml: life, r: Math.random() * 4 + 1.5, col });
+    parts.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s, life, ml: life, r: Math.random()*4+1.5, col });
   }
 }
 
 /* ── Bullets ── */
-function bul(x, y, vx, vy) {
-  bullets.push({ x, y, vx, vy, r: BR, near: false });
-}
+function bul(x, y, vx, vy) { bullets.push({ x, y, vx, vy, r: BR, near: false }); }
 
 function edgePt(side) {
-  const spread = (Math.random() - 0.5) * 0.9;
-  if (side === 0) return [Math.random() * W, -12,   Math.PI / 2 + spread];
-  if (side === 1) return [W + 12, Math.random() * H, Math.PI     + spread];
-  if (side === 2) return [Math.random() * W, H + 12, -Math.PI / 2 + spread];
-                  return [-12,   Math.random() * H, 0             + spread];
+  const sp = (Math.random() - 0.5) * 0.9;
+  if (side === 0) return [Math.random()*W, -12,    Math.PI/2  + sp];
+  if (side === 1) return [W+12, Math.random()*H,   Math.PI    + sp];
+  if (side === 2) return [Math.random()*W, H+12,   -Math.PI/2 + sp];
+                  return [-12,  Math.random()*H,   0          + sp];
 }
 
 function spawnWave() {
-  const diff = 1 + frame / 2200;
-  const spd  = 2.2 + diff * 0.6;
+  const diff = getDiff();
+  const spd  = 1.5 + diff * 0.55;   // 1.5 → ~4.8
 
-  // Cycle patterns
+  // Pattern cycling (only from available set)
   if (--patT <= 0) {
-    patName = PATS[Math.floor(Math.random() * PATS.length)];
-    patT = 80 + (Math.random() * 60 | 0);
+    const pool = availablePats(diff);
+    patName = pool[Math.floor(Math.random() * pool.length)];
+    patT    = 80 + (Math.random() * 60 | 0);
   }
 
-  const iv = Math.max(6, 22 - diff * 2.5 | 0);
+  const iv = Math.max(8, 52 - diff * 7 | 0); // 52 → 8
   if (frame % iv !== 0) return;
 
   if (patName === 'scatter') {
     const [x, y, a] = edgePt(frame % 4);
-    bul(x, y, Math.cos(a) * spd, Math.sin(a) * spd);
+    bul(x, y, Math.cos(a)*spd, Math.sin(a)*spd);
 
   } else if (patName === 'fan') {
-    const [x, y, base] = edgePt(Math.random() * 4 | 0);
+    const [x, y, base] = edgePt(Math.random()*4|0);
     const n = Math.min(5, 3 + (diff * 0.4 | 0));
     for (let i = 0; i < n; i++) {
-      const a = base + (i - (n - 1) / 2) * 0.3;
-      bul(x, y, Math.cos(a) * spd, Math.sin(a) * spd);
+      const a = base + (i - (n-1)/2) * 0.3;
+      bul(x, y, Math.cos(a)*spd, Math.sin(a)*spd);
     }
 
   } else if (patName === 'spiral') {
     spAngle += 0.35;
     const arms = Math.min(4, 1 + (diff * 0.5 | 0));
     for (let i = 0; i < arms; i++) {
-      const a  = spAngle + i * Math.PI * 2 / arms;
-      const ox = W / 2 + Math.cos(a) * W * 0.65;
-      const oy = H / 2 + Math.sin(a) * H * 0.65;
+      const a  = spAngle + i * Math.PI*2 / arms;
+      const ox = W/2 + Math.cos(a)*W*0.65;
+      const oy = H/2 + Math.sin(a)*H*0.65;
       const ta = Math.atan2(P.y - oy, P.x - ox);
-      bul(ox, oy, Math.cos(ta) * spd, Math.sin(ta) * spd);
+      bul(ox, oy, Math.cos(ta)*spd, Math.sin(ta)*spd);
     }
 
   } else if (patName === 'cross') {
     const s2 = spd * 1.1;
-    bul(-12,   H / 2,  s2,   0);
-    bul(W + 12, H / 2, -s2,  0);
-    bul(W / 2,  -12,    0,   s2);
-    bul(W / 2, H + 12,  0,  -s2);
+    bul(-12,   H/2,   s2,   0);
+    bul(W+12,  H/2,  -s2,   0);
+    bul(W/2,   -12,    0,   s2);
+    bul(W/2,   H+12,   0,  -s2);
 
   } else if (patName === 'aim') {
-    const [x, y] = edgePt(Math.random() * 4 | 0);
+    const [x, y] = edgePt(Math.random()*4|0);
     const ta = Math.atan2(P.y - y, P.x - x);
-    bul(x, y, Math.cos(ta) * spd * 1.3, Math.sin(ta) * spd * 1.3);
+    bul(x, y, Math.cos(ta)*spd*1.3, Math.sin(ta)*spd*1.3);
   }
 }
 
 /* ── Update ── */
 function update() {
+  // Menu: animate demo bullets
+  if (state === ST.MENU) {
+    menuT++;
+    if (menuT % 30 === 0) {
+      const side = Math.random()*4|0;
+      const [x, y, a] = edgePt(side);
+      menuBuls.push({ x, y, vx: Math.cos(a)*1.4, vy: Math.sin(a)*1.4 });
+    }
+    for (let i = menuBuls.length - 1; i >= 0; i--) {
+      const b = menuBuls[i];
+      b.x += b.vx; b.y += b.vy;
+      if (b.x < -60 || b.x > W+60 || b.y < -60 || b.y > H+60) menuBuls.splice(i, 1);
+    }
+    return;
+  }
+
+  // Countdown
+  if (state === ST.COUNTDOWN) {
+    // Move player during countdown
+    let dx = 0, dy = 0;
+    if (K.ArrowLeft  || K.KeyA) dx -= 1;
+    if (K.ArrowRight || K.KeyD) dx += 1;
+    if (K.ArrowUp    || K.KeyW) dy -= 1;
+    if (K.ArrowDown  || K.KeyS) dy += 1;
+    if (useMouse && mx >= 0) {
+      const ex = mx-P.x, ey = my-P.y, d = Math.hypot(ex, ey);
+      if (d > 4) { dx = ex/d; dy = ey/d; }
+    }
+    const len = Math.hypot(dx, dy);
+    if (len > 0) { dx /= len; dy /= len; }
+    P.x = Math.max(PR, Math.min(W-PR, P.x + dx*PS));
+    P.y = Math.max(PR, Math.min(H-PR, P.y + dy*PS));
+
+    if (--cdFrame <= 0) state = ST.PLAY;
+    return;
+  }
+
   if (state !== ST.PLAY) return;
   frame++;
   score = frame / 60 * 10 | 0;
+
+  // Phase transition check
+  const diff     = getDiff();
+  const phaseIdx = getPhaseIdx(diff);
+  if (phaseIdx > lastPhase) {
+    lastPhase    = phaseIdx;
+    phaseNote    = PHASE_DEFS[phaseIdx][1];
+    phaseNoteT   = 150;
+    phaseNoteCol = PHASE_DEFS[phaseIdx][2];
+    // Flash particles
+    spawnParts(W/2, H/2, 20, [255,255,100], 5, 35);
+  }
+  if (phaseNoteT > 0) phaseNoteT--;
 
   // Player movement
   let dx = 0, dy = 0;
@@ -217,20 +309,18 @@ function update() {
   if (K.ArrowUp    || K.KeyW) dy -= 1;
   if (K.ArrowDown  || K.KeyS) dy += 1;
   if (useMouse && mx >= 0) {
-    const ex = mx - P.x, ey = my - P.y;
-    const d  = Math.hypot(ex, ey);
-    if (d > 4) { dx = ex / d; dy = ey / d; }
+    const ex = mx-P.x, ey = my-P.y, d = Math.hypot(ex, ey);
+    if (d > 4) { dx = ex/d; dy = ey/d; }
   }
   const len = Math.hypot(dx, dy);
   if (len > 0) { dx /= len; dy /= len; }
-
   const spd = dashing ? DS : PS;
-  P.x = Math.max(PR, Math.min(W - PR, P.x + dx * spd));
-  P.y = Math.max(PR, Math.min(H - PR, P.y + dy * spd));
+  P.x = Math.max(PR, Math.min(W-PR, P.x + dx*spd));
+  P.y = Math.max(PR, Math.min(H-PR, P.y + dy*spd));
 
   if (dashing && --dashT <= 0) dashing = false;
   if (dashCD > 0) dashCD--;
-  if (shakeT > 0) shakeT--;
+  if (shakeT  > 0) shakeT--;
 
   spawnWave();
 
@@ -238,29 +328,23 @@ function update() {
   for (let i = bullets.length - 1; i >= 0; i--) {
     const b = bullets[i];
     b.x += b.vx; b.y += b.vy;
-
-    if (b.x < -60 || b.x > W + 60 || b.y < -60 || b.y > H + 60) {
-      bullets.splice(i, 1); continue;
-    }
+    if (b.x < -60 || b.x > W+60 || b.y < -60 || b.y > H+60) { bullets.splice(i,1); continue; }
 
     const d = Math.hypot(P.x - b.x, P.y - b.y);
 
-    // Hit detection
     if (!dashing && d < PR + BR - 1) {
-      spawnParts(P.x, P.y, 35, [255, 80,  0], 7, 50);
-      spawnParts(P.x, P.y, 15, [255, 220, 80], 3, 30);
+      spawnParts(P.x, P.y, 35, [255,80,0],   7, 50);
+      spawnParts(P.x, P.y, 15, [255,220,80], 3, 30);
       shakeT = 18;
       if (score > best) { best = score; localStorage.setItem('dg_best', best); }
       state = ST.DEAD;
       return;
     }
 
-    // Near-miss combo (triggers once per bullet entry into zone)
     if (!dashing && !b.near && d < PR + BR + NM) {
-      b.near = true;
-      combo++; comboT = 90;
+      b.near = true; combo++; comboT = 90;
       score += combo * 5;
-      spawnParts((P.x + b.x) / 2, (P.y + b.y) / 2, 5, [255, 255, 0], 2, 18);
+      spawnParts((P.x+b.x)/2, (P.y+b.y)/2, 5, [255,255,0], 2, 18);
     } else if (d >= PR + BR + NM) {
       b.near = false;
     }
@@ -268,7 +352,6 @@ function update() {
 
   if (comboT > 0) comboT--; else combo = 0;
 
-  // Particle update
   for (let i = parts.length - 1; i >= 0; i--) {
     const p = parts[i];
     p.x += p.vx; p.y += p.vy;
@@ -277,42 +360,52 @@ function update() {
   }
 }
 
-/* ── Draw Helpers ── */
+/* ── Draw helpers ── */
 function glow(x, y, r, col, a = 0.6) {
-  const g = ctx.createRadialGradient(x, y, 0, x, y, r * 3);
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r*3);
   g.addColorStop(0, `rgba(${col},${a})`);
   g.addColorStop(1, `rgba(${col},0)`);
   ctx.fillStyle = g;
-  ctx.beginPath(); ctx.arc(x, y, r * 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, r*3, 0, Math.PI*2); ctx.fill();
 }
 function dot(x, y, r, col) {
   ctx.fillStyle = col;
-  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+}
+function rect(x, y, w, h, col, alpha = 1) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  ctx.fillStyle = col; ctx.fillRect(x, y, w, h);
+  ctx.restore();
+}
+function txt(str, x, y, col, size, align = 'center') {
+  ctx.fillStyle = col; ctx.font = size; ctx.textAlign = align;
+  ctx.fillText(str, x, y);
+}
+
+/* ── Draw background ── */
+function drawBG() {
+  ctx.fillStyle = '#04060d';
+  ctx.fillRect(-10, -10, W+20, H+20);
+  for (const s of stars) {
+    s.b += 0.018;
+    ctx.fillStyle = `rgba(180,200,255,${0.22 + Math.sin(s.b)*0.13})`;
+    ctx.beginPath(); ctx.arc(s.x*W, s.y*H, s.r, 0, Math.PI*2); ctx.fill();
+  }
 }
 
 /* ── Draw ── */
 function draw() {
-  const sx = shakeT > 0 ? (Math.random() - 0.5) * 8 : 0;
-  const sy = shakeT > 0 ? (Math.random() - 0.5) * 8 : 0;
+  const sx = shakeT > 0 ? (Math.random()-0.5)*8 : 0;
+  const sy = shakeT > 0 ? (Math.random()-0.5)*8 : 0;
   ctx.save(); ctx.translate(sx, sy);
+  drawBG();
 
-  // Background
-  ctx.fillStyle = '#04060d';
-  ctx.fillRect(-10, -10, W + 20, H + 20);
-
-  // Stars
-  for (const s of stars) {
-    s.b += 0.018;
-    ctx.fillStyle = `rgba(180,200,255,${0.22 + Math.sin(s.b) * 0.13})`;
-    ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2); ctx.fill();
-  }
-
-  if (state === ST.MENU) { drawMenu(); ctx.restore(); return; }
+  if (state === ST.MENU)      { drawMenu();      ctx.restore(); return; }
+  if (state === ST.COUNTDOWN) { drawCountdown(); ctx.restore(); return; }
 
   // Particles
   for (const p of parts) {
-    const a = p.life / p.ml;
-    ctx.save(); ctx.globalAlpha = a;
+    ctx.save(); ctx.globalAlpha = p.life/p.ml;
     glow(p.x, p.y, p.r, p.col.join(','), 0.5);
     dot(p.x, p.y, p.r, `rgb(${p.col.join(',')})`);
     ctx.restore();
@@ -322,9 +415,8 @@ function draw() {
   for (const b of bullets) {
     glow(b.x, b.y, b.r, '255,50,20', 0.32);
     dot(b.x, b.y, b.r, b.near ? '#ff8040' : '#ff3c1e');
-    // Trail
     ctx.fillStyle = 'rgba(255,120,60,0.35)';
-    ctx.beginPath(); ctx.arc(b.x - b.vx, b.y - b.vy, b.r * 0.55, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(b.x-b.vx, b.y-b.vy, b.r*0.55, 0, Math.PI*2); ctx.fill();
   }
 
   // Player
@@ -334,88 +426,201 @@ function draw() {
     const pc = dashing ? '0,220,255' : '90,200,255';
     glow(P.x, P.y, PR, pc, 0.85);
     dot(P.x, P.y, PR, `rgb(${pc})`);
-    dot(P.x, P.y, PR * 0.38, '#fff');
+    dot(P.x, P.y, PR*0.38, '#fff');
     ctx.restore();
   }
 
   drawHUD();
+  drawPhaseNote();
   if (state === ST.DEAD) drawGameOver();
   ctx.restore();
-}
-
-/* ── HUD ── */
-function drawHUD() {
-  ctx.textAlign = 'center';
-
-  // Score
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 26px monospace';
-  ctx.fillText(String(score).padStart(6, '0'), W / 2, 38);
-
-  // Best
-  ctx.fillStyle = 'rgba(255,255,255,0.3)';
-  ctx.font = '11px monospace';
-  ctx.fillText('BEST ' + String(best).padStart(6, '0'), W / 2, 54);
-
-  // Combo
-  if (combo > 1 && comboT > 0) {
-    const a = Math.min(1, comboT / 30);
-    ctx.save(); ctx.globalAlpha = a;
-    ctx.font = `bold ${Math.min(12 + combo * 2, 28)}px monospace`;
-    ctx.fillStyle = '#ff0'; ctx.textAlign = 'left';
-    ctx.fillText(`×${combo} COMBO`, 12, H - 48);
-    ctx.restore();
-  }
-
-  // Dash bar
-  const dp = dashCD > 0 ? 1 - dashCD / DC : 1;
-  ctx.fillStyle = '#112'; ctx.fillRect(12, H - 24, 72, 7);
-  ctx.fillStyle = dp >= 1 ? '#0ef' : '#05a'; ctx.fillRect(12, H - 24, 72 * dp, 7);
-  ctx.strokeStyle = '#0ef'; ctx.lineWidth = 1; ctx.strokeRect(12, H - 24, 72, 7);
-  ctx.fillStyle = '#0ef'; ctx.font = '10px monospace'; ctx.textAlign = 'left';
-  ctx.fillText('SPACE = DASH', 88, H - 17);
-
-  // Elapsed time
-  ctx.fillStyle = 'rgba(255,255,255,0.22)';
-  ctx.font = '11px monospace'; ctx.textAlign = 'right';
-  ctx.fillText(`${Math.floor(frame / 60)}s`, W - 10, H - 17);
-
-  // Pattern label (debug-style, subtle)
-  ctx.fillStyle = 'rgba(255,255,255,0.1)';
-  ctx.font = '10px monospace'; ctx.textAlign = 'right';
-  ctx.fillText(patName, W - 10, H - 30);
 }
 
 /* ── Menu ── */
 function drawMenu() {
   const t = Date.now();
-  ctx.save();
 
-  // Title
-  ctx.shadowColor = '#0ef'; ctx.shadowBlur = 40;
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 70px monospace'; ctx.textAlign = 'center';
-  ctx.fillText('DODGE', W / 2, H / 2 - 65);
-
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = '#f63'; ctx.font = '16px monospace';
-  ctx.fillText('弾幕サバイバル', W / 2, H / 2 - 26);
-
-  // Instructions
-  ctx.fillStyle = 'rgba(255,255,255,0.52)'; ctx.font = '13px monospace';
-  ['WASD / 矢印キー で移動', 'マウス / タッチ でも操作', 'SPACE でダッシュ（無敵）', '弾のニアミスでコンボボーナス']
-    .forEach((l, i) => ctx.fillText(l, W / 2, H / 2 + 22 + i * 24));
-
-  // Pulsing prompt
-  const p = 0.55 + 0.45 * Math.sin(t / 440);
-  ctx.fillStyle = `rgba(0,229,255,${p})`; ctx.font = 'bold 15px monospace';
-  ctx.fillText('クリック / SPACE でスタート', W / 2, H / 2 + 136);
-
-  // Best score
-  if (best > 0) {
-    ctx.fillStyle = 'rgba(255,215,0,0.8)'; ctx.font = '13px monospace';
-    ctx.fillText(`🏆 ベスト: ${best}`, W / 2, H / 2 + 162);
+  // Demo bullets in background
+  for (const b of menuBuls) {
+    glow(b.x, b.y, BR, '255,50,20', 0.2);
+    dot(b.x, b.y, BR, 'rgba(255,60,30,0.5)');
   }
 
+  // Dark overlay so text is readable
+  rect(0, 0, W, H, 'rgba(4,6,13,0.6)');
+
+  // ── Title block ──
+  const titleY = H * 0.22;
+  ctx.save();
+  ctx.shadowColor = '#0ef'; ctx.shadowBlur = 50;
+  txt('DODGE', W/2, titleY, '#fff', 'bold 72px monospace');
+  ctx.shadowBlur = 0;
+  txt('弾幕サバイバル', W/2, titleY + 38, '#f74', '16px monospace');
+  ctx.restore();
+
+  // ── How to play card ──
+  const cardX = W/2 - 170, cardY = H*0.40, cardW = 340, cardH = 130;
+  ctx.save();
+  ctx.globalAlpha = 0.15;
+  ctx.fillStyle = '#0ef'; ctx.fillRect(cardX, cardY, cardW, cardH);
+  ctx.globalAlpha = 0.5;
+  ctx.strokeStyle = '#0ef'; ctx.lineWidth = 1;
+  ctx.strokeRect(cardX, cardY, cardW, cardH);
+  ctx.restore();
+
+  ctx.fillStyle = '#0ef'; ctx.font = '11px monospace'; ctx.textAlign = 'left';
+  ctx.fillText('HOW TO PLAY', cardX + 12, cardY + 18);
+
+  const rows = [
+    ['移動',   'WASD / 矢印  /  マウス  /  タッチ'],
+    ['ダッシュ', 'SPACE  （無敵・高速）'],
+    ['得点',   '生存時間 × 10 ＋ ニアミスコンボ'],
+  ];
+  ctx.font = '12px monospace';
+  rows.forEach(([label, val], i) => {
+    const y = cardY + 40 + i * 30;
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, cardX + 12, y);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(val, cardX + 80, y);
+  });
+
+  // ── Phase preview strip ──
+  const stripY = H*0.40 + cardH + 18;
+  ctx.font = '10px monospace'; ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.fillText('難易度は時間とともに上昇します', W/2, stripY);
+  const pw = 46, ph = 16, gap = 4;
+  const totalW = PHASE_DEFS.length * (pw + gap) - gap;
+  const startX = W/2 - totalW/2;
+  PHASE_DEFS.forEach(([, label, col], i) => {
+    const px = startX + i*(pw+gap);
+    const py = stripY + 6;
+    ctx.save();
+    ctx.globalAlpha = 0.2; ctx.fillStyle = col; ctx.fillRect(px, py, pw, ph);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(px, py, pw, ph);
+    ctx.fillStyle = col; ctx.font = '9px monospace';
+    ctx.fillText(label.replace('PHASE ', 'P'), px + pw/2, py + 11);
+    ctx.restore();
+  });
+
+  // ── Best score ──
+  if (best > 0) {
+    const by = stripY + 50;
+    ctx.fillStyle = 'rgba(255,215,0,0.85)';
+    ctx.font = 'bold 13px monospace'; ctx.textAlign = 'center';
+    ctx.fillText(`🏆  ベスト: ${best}`, W/2, by);
+  }
+
+  // ── Pulsing start prompt ──
+  const pulse = 0.6 + 0.4 * Math.sin(t / 430);
+  ctx.save();
+  ctx.globalAlpha = pulse;
+  const promptY = H - 52;
+  // Button background
+  ctx.fillStyle = 'rgba(0,229,255,0.12)';
+  ctx.beginPath();
+  ctx.roundRect(W/2-120, promptY-22, 240, 36, 6);
+  ctx.fill();
+  ctx.strokeStyle = '#0ef'; ctx.lineWidth = 1;
+  ctx.stroke();
+  txt('▶  クリック / SPACE でスタート', W/2, promptY, '#0ef', 'bold 14px monospace');
+  ctx.restore();
+}
+
+/* ── Countdown ── */
+function drawCountdown() {
+  // Show player
+  if (P) {
+    const pc = '90,200,255';
+    glow(P.x, P.y, PR, pc, 0.85);
+    dot(P.x, P.y, PR, `rgb(${pc})`);
+    dot(P.x, P.y, PR*0.38, '#fff');
+  }
+
+  const secs = Math.ceil(cdFrame / 60);
+  const frac = (cdFrame % 60) / 60;        // 1→0 within each second
+  const scale = 1 + frac * 1.2;            // pulses large → normal
+  const alpha = 0.4 + frac * 0.6;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(W/2, H/2);
+  ctx.scale(scale, scale);
+  ctx.shadowColor = '#0ef'; ctx.shadowBlur = 40;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 96px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(secs, 0, 32);
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.font = '14px monospace'; ctx.textAlign = 'center';
+  ctx.fillText('準備して！', W/2, H/2 + 72);
+
+  // Controls reminder
+  ctx.fillStyle = 'rgba(0,229,255,0.5)';
+  ctx.font = '11px monospace';
+  ctx.fillText('SPACE = ダッシュ（無敵）', W/2, H - 30);
+}
+
+/* ── HUD ── */
+function drawHUD() {
+  // Score
+  txt(String(score).padStart(6,'0'), W/2, 38, '#fff', 'bold 26px monospace');
+  txt('BEST ' + String(best).padStart(6,'0'), W/2, 54, 'rgba(255,255,255,0.3)', '11px monospace');
+
+  // Phase badge
+  const diff = getDiff();
+  const pIdx = getPhaseIdx(diff);
+  const [, pLabel, pCol] = PHASE_DEFS[pIdx];
+  ctx.save();
+  ctx.globalAlpha = 0.18; ctx.fillStyle = pCol;
+  ctx.fillRect(W-80, 8, 70, 20);
+  ctx.globalAlpha = 0.7; ctx.strokeStyle = pCol; ctx.lineWidth = 1;
+  ctx.strokeRect(W-80, 8, 70, 20);
+  ctx.restore();
+  txt(pLabel, W-45, 22, pCol, 'bold 10px monospace');
+
+  // Combo
+  if (combo > 1 && comboT > 0) {
+    const a = Math.min(1, comboT/30);
+    ctx.save(); ctx.globalAlpha = a;
+    ctx.font = `bold ${Math.min(12+combo*2,28)}px monospace`;
+    ctx.fillStyle = '#ff0'; ctx.textAlign = 'left';
+    ctx.fillText(`×${combo} COMBO`, 12, H-48);
+    ctx.restore();
+  }
+
+  // Dash bar
+  const dp = dashCD > 0 ? 1 - dashCD/DC : 1;
+  ctx.fillStyle = '#112'; ctx.fillRect(12, H-24, 72, 7);
+  ctx.fillStyle = dp >= 1 ? '#0ef' : '#05a'; ctx.fillRect(12, H-24, 72*dp, 7);
+  ctx.strokeStyle = '#0ef'; ctx.lineWidth = 1; ctx.strokeRect(12, H-24, 72, 7);
+  txt('SPACE = DASH', 88, H-17, '#0ef', '10px monospace', 'left');
+
+  // Time
+  txt(`${Math.floor(frame/60)}s`, W-10, H-17, 'rgba(255,255,255,0.22)', '11px monospace', 'right');
+}
+
+/* ── Phase notification ── */
+function drawPhaseNote() {
+  if (phaseNoteT <= 0) return;
+  const a  = Math.min(1, phaseNoteT / 30) * Math.min(1, (phaseNoteT) / 150 * 3);
+  const sc = 1 + (1 - Math.min(1, phaseNoteT/60)) * 0.3;
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.translate(W/2, H/2 - 60);
+  ctx.scale(sc, sc);
+  ctx.shadowColor = phaseNoteCol; ctx.shadowBlur = 30;
+  ctx.fillStyle = phaseNoteCol;
+  ctx.font = 'bold 28px monospace'; ctx.textAlign = 'center';
+  ctx.fillText(phaseNote, 0, 0);
+  ctx.font = '12px monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('難易度上昇！', 0, 22);
   ctx.restore();
 }
 
@@ -425,26 +630,25 @@ function drawGameOver() {
   ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, 0, W, H);
 
   ctx.shadowColor = '#f30'; ctx.shadowBlur = 25;
-  ctx.fillStyle = '#f55'; ctx.font = 'bold 50px monospace'; ctx.textAlign = 'center';
-  ctx.fillText('GAME OVER', W / 2, H / 2 - 52);
-
+  txt('GAME OVER', W/2, H/2-52, '#f55', 'bold 50px monospace');
   ctx.shadowBlur = 0;
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 38px monospace';
-  ctx.fillText(score, W / 2, H / 2 + 8);
+
+  txt(String(score), W/2, H/2+8, '#fff', 'bold 38px monospace');
 
   const isNew = score >= best && score > 0;
   if (isNew) {
-    ctx.fillStyle = '#fd0'; ctx.font = 'bold 15px monospace';
-    ctx.fillText('🏆 NEW BEST!', W / 2, H / 2 + 38);
+    txt('🏆 NEW BEST!', W/2, H/2+38, '#fd0', 'bold 15px monospace');
   } else {
-    ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.font = '13px monospace';
-    ctx.fillText(`ベスト: ${best}`, W / 2, H / 2 + 38);
+    txt(`ベスト: ${best}`, W/2, H/2+38, 'rgba(255,255,255,0.4)', '13px monospace');
   }
 
-  const pulse = 0.55 + 0.45 * Math.sin(Date.now() / 500);
-  ctx.fillStyle = `rgba(0,229,255,${pulse})`; ctx.font = 'bold 14px monospace';
-  ctx.fillText('クリック / SPACE でリトライ', W / 2, H / 2 + 82);
+  // Stats
+  const secs = Math.floor(frame / 60); // frame was last play frame
+  txt(`生存時間: ${secs}s`, W/2, H/2+62, 'rgba(255,255,255,0.35)', '12px monospace');
 
+  const pulse = 0.6 + 0.4 * Math.sin(Date.now()/500);
+  ctx.globalAlpha = pulse;
+  txt('クリック / SPACE でリトライ', W/2, H/2+92, '#0ef', 'bold 14px monospace');
   ctx.restore();
 }
 
